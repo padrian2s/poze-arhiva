@@ -14,11 +14,13 @@ import sys
 from pathlib import Path
 from typing import Optional, List, Tuple
 from datetime import datetime
+import time
 
 
 class BatchGitPusher:
     def __init__(self, source_dir: str, db_path: str = "batch_tracker.db",
-                 max_batch_size_mb: float = 600, target_repo_dir: Optional[str] = None):
+                 max_batch_size_mb: float = 600, target_repo_dir: Optional[str] = None,
+                 max_file_size_mb: float = 100):
         """
         Initialize the batch pusher.
 
@@ -27,10 +29,12 @@ class BatchGitPusher:
             db_path: SQLite database path
             max_batch_size_mb: Maximum batch size in MB (default 600MB)
             target_repo_dir: Target Git repository directory (defaults to source_dir)
+            max_file_size_mb: Maximum individual file size in MB (default 100MB for GitHub)
         """
         self.source_dir = Path(source_dir).resolve()
         self.db_path = db_path
         self.max_batch_size = int(max_batch_size_mb * 1024 * 1024)  # Convert to bytes
+        self.max_file_size = int(max_file_size_mb * 1024 * 1024)  # Convert to bytes
         self.target_repo_dir = Path(target_repo_dir).resolve() if target_repo_dir else self.source_dir
 
         if not self.source_dir.exists():
@@ -198,14 +202,17 @@ class BatchGitPusher:
         current_batch_files = []
         current_batch_size = 0
         batches_created = 0
+        skipped_files = []
 
         for file_id, size, rel_path in cursor.fetchall():
-            # Check if single file exceeds max batch size
+            # Skip files that exceed max file size (e.g., GitHub's 100MB limit)
+            if size > self.max_file_size:
+                skipped_files.append((file_id, rel_path, size, 'exceeds_max_file_size'))
+                continue
+
+            # Skip files that exceed max batch size
             if size > self.max_batch_size:
-                print(f"⚠️  File exceeds max batch size: {rel_path} ({self._format_size(size)})")
-                # Create a dedicated batch for this file
-                self._create_batch_record([file_id], size)
-                batches_created += 1
+                skipped_files.append((file_id, rel_path, size, 'exceeds_max_batch_size'))
                 continue
 
             # Check if adding this file would exceed batch size
@@ -226,6 +233,27 @@ class BatchGitPusher:
             batches_created += 1
 
         print(f"✅ Created {batches_created} batches")
+
+        if skipped_files:
+            total_skipped_size = sum(size for _, _, size, _ in skipped_files)
+            file_size_skipped = [f for f in skipped_files if f[3] == 'exceeds_max_file_size']
+            batch_size_skipped = [f for f in skipped_files if f[3] == 'exceeds_max_batch_size']
+
+            if file_size_skipped:
+                file_size_total = sum(size for _, _, size, _ in file_size_skipped)
+                print(f"⚠️  Skipped {len(file_size_skipped):,} files (>{self._format_size(self.max_file_size)}, total: {self._format_size(file_size_total)})")
+                if len(file_size_skipped) <= 10:
+                    for _, rel_path, size, _ in file_size_skipped:
+                        print(f"   - {rel_path} ({self._format_size(size)})")
+                else:
+                    for _, rel_path, size, _ in file_size_skipped[:5]:
+                        print(f"   - {rel_path} ({self._format_size(size)})")
+                    print(f"   ... and {len(file_size_skipped) - 5} more files")
+
+            if batch_size_skipped:
+                batch_size_total = sum(size for _, _, size, _ in batch_size_skipped)
+                print(f"⚠️  Skipped {len(batch_size_skipped):,} files (exceeds batch size, total: {self._format_size(batch_size_total)})")
+
         self._print_batch_summary()
 
     def _create_batch_record(self, file_ids: List[int], total_size: int):
@@ -285,10 +313,29 @@ class BatchGitPusher:
             print("✅ No pending batches to commit.")
             return
 
-        print(f"🚀 Found {len(pending_batches)} pending batches")
+        # Calculate totals for progress tracking
+        total_batches = len(pending_batches)
+        total_size = sum(size for _, size, _ in pending_batches)
+        total_files = sum(file_count for _, _, file_count in pending_batches)
+
+        print(f"🚀 Processing {total_batches} pending batches")
+        print(f"   Total: {total_files:,} files ({self._format_size(total_size)})")
+        if start_from_batch:
+            print(f"   Range: Batch #{pending_batches[0][0]} to #{pending_batches[-1][0]}")
+
+        # Track cumulative progress and timing
+        processed_batches = 0
+        processed_size = 0
+        processed_files = 0
+        start_time = time.time()
+        batch_times = []  # Track individual batch times for averaging
 
         for batch_id, size, file_count in pending_batches:
-            print(f"\n{'[DRY RUN] ' if dry_run else ''}Processing Batch #{batch_id}: {file_count} files ({self._format_size(size)})")
+            batch_start_time = time.time()
+            processed_batches += 1
+            progress_pct = (processed_batches / total_batches) * 100
+
+            print(f"\n{'[DRY RUN] ' if dry_run else ''}[{processed_batches}/{total_batches}] ({progress_pct:.0f}%) Batch #{batch_id}: {file_count} files ({self._format_size(size)})")
 
             try:
                 if not dry_run:
@@ -341,6 +388,35 @@ class BatchGitPusher:
                     self.conn.commit()
                     print(f"  ✅ Pushed to remote")
 
+                # Update cumulative stats
+                processed_size += size
+                processed_files += file_count
+                remaining_batches = total_batches - processed_batches
+                remaining_size = total_size - processed_size
+                remaining_files = total_files - processed_files
+
+                # Track batch time
+                batch_elapsed = time.time() - batch_start_time
+                batch_times.append(batch_elapsed)
+
+                # Calculate time estimates
+                elapsed_total = time.time() - start_time
+                if processed_batches > 0:
+                    avg_time_per_batch = sum(batch_times) / len(batch_times)
+                    estimated_remaining_time = avg_time_per_batch * remaining_batches
+                    estimated_total_time = elapsed_total + estimated_remaining_time
+
+                    elapsed_str = self._format_time(elapsed_total)
+                    remaining_str = self._format_time(estimated_remaining_time)
+                    total_str = self._format_time(estimated_total_time)
+
+                    print(f"  📊 Progress: {self._format_size(processed_size)}/{self._format_size(total_size)} " +
+                          f"({processed_files:,}/{total_files:,} files) | Remaining: {remaining_batches} batches")
+                    print(f"  ⏱️  Time: Elapsed: {elapsed_str} | Est. Remaining: {remaining_str} | Est. Total: {total_str}")
+                else:
+                    print(f"  📊 Progress: {self._format_size(processed_size)}/{self._format_size(total_size)} " +
+                          f"({processed_files:,}/{total_files:,} files) | Remaining: {remaining_batches} batches")
+
             except subprocess.CalledProcessError as e:
                 error_msg = f"Git error: {e.stderr if hasattr(e, 'stderr') else str(e)}"
                 print(f"  ❌ Error: {error_msg}", file=sys.stderr)
@@ -366,6 +442,22 @@ class BatchGitPusher:
                     self.conn.commit()
 
                 raise
+
+        # Print final summary
+        if not dry_run and processed_batches > 0:
+            total_elapsed = time.time() - start_time
+            avg_time = sum(batch_times) / len(batch_times) if batch_times else 0
+
+            print(f"\n{'='*60}")
+            print(f"✅ BATCH PROCESSING COMPLETE")
+            print(f"{'='*60}")
+            print(f"Processed: {processed_batches} batches")
+            print(f"Total data: {self._format_size(processed_size)}")
+            print(f"Total files: {processed_files:,}")
+            print(f"Total time: {self._format_time(total_elapsed)}")
+            print(f"Avg time/batch: {self._format_time(avg_time)}")
+            print(f"Status: {'Committed and Pushed' if push else 'Committed (not pushed)'}")
+            print(f"{'='*60}")
 
     def _copy_files_to_repo(self, batch_files: List[Tuple[str, str]]):
         """Copy files from source to target repository."""
@@ -419,13 +511,54 @@ class BatchGitPusher:
 
     def _git_push(self):
         """Push commits to remote."""
-        subprocess.run(
-            ['git', 'push'],
+        # First check if we have a remote configured
+        result = subprocess.run(
+            ['git', 'remote'],
+            cwd=self.target_repo_dir,
+            capture_output=True,
+            text=True
+        )
+
+        if not result.stdout.strip():
+            raise RuntimeError("No git remote configured. Please add a remote first: git remote add origin <url>")
+
+        # Get current branch name
+        result = subprocess.run(
+            ['git', 'branch', '--show-current'],
             cwd=self.target_repo_dir,
             check=True,
             capture_output=True,
             text=True
         )
+        current_branch = result.stdout.strip()
+
+        # Check if branch has upstream
+        result = subprocess.run(
+            ['git', 'rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}'],
+            cwd=self.target_repo_dir,
+            capture_output=True,
+            text=True
+        )
+
+        # If no upstream, set it up automatically
+        if result.returncode != 0:
+            print(f"  ⚙️  Setting upstream for branch '{current_branch}'...")
+            subprocess.run(
+                ['git', 'push', '--set-upstream', 'origin', current_branch],
+                cwd=self.target_repo_dir,
+                check=True,
+                capture_output=True,
+                text=True
+            )
+        else:
+            # Normal push
+            subprocess.run(
+                ['git', 'push'],
+                cwd=self.target_repo_dir,
+                check=True,
+                capture_output=True,
+                text=True
+            )
 
     def _update_batch_status(self, batch_id: int, status: str):
         """Update batch status."""
@@ -483,6 +616,122 @@ class BatchGitPusher:
         self.conn.commit()
         print(f"✅ Reset {affected} failed batches to pending status")
 
+    def clean_oversized_batches(self):
+        """Remove batches that exceed the max batch size and unassign their files."""
+        cursor = self.conn.cursor()
+
+        # Find oversized batches
+        cursor.execute("""
+            SELECT id, total_size_bytes, file_count
+            FROM batches
+            WHERE total_size_bytes > ?
+        """, (self.max_batch_size,))
+
+        oversized = cursor.fetchall()
+
+        if not oversized:
+            print("✅ No oversized batches found")
+            return
+
+        print(f"🧹 Found {len(oversized)} oversized batches")
+
+        for batch_id, size, file_count in oversized:
+            print(f"   Removing batch #{batch_id}: {file_count} files ({self._format_size(size)})")
+
+            # Unassign files from this batch
+            cursor.execute("UPDATE files SET batch_id = NULL WHERE batch_id = ?", (batch_id,))
+
+            # Delete the batch
+            cursor.execute("DELETE FROM batches WHERE id = ?", (batch_id,))
+
+        self.conn.commit()
+        print(f"✅ Cleaned {len(oversized)} oversized batches")
+        print(f"💡 Run --create-batches to re-batch the unassigned files")
+
+    def clean_batches_with_large_files(self, reset_git: bool = False):
+        """Remove batches containing files that exceed max_file_size and unassign their files."""
+        cursor = self.conn.cursor()
+
+        # Find batches with files exceeding max file size
+        cursor.execute("""
+            SELECT DISTINCT b.id, b.total_size_bytes, b.file_count, b.status, b.commit_hash
+            FROM batches b
+            JOIN files f ON f.batch_id = b.id
+            WHERE f.size_bytes > ?
+            ORDER BY b.id
+        """, (self.max_file_size,))
+
+        problem_batches = cursor.fetchall()
+
+        if not problem_batches:
+            print("✅ No batches contain files exceeding max file size")
+            return
+
+        print(f"🧹 Found {len(problem_batches)} batches containing oversized files")
+
+        # Check if any were already committed
+        committed_batches = [b for b in problem_batches if b[3] in ('committed', 'pushed')]
+
+        if committed_batches and reset_git:
+            print(f"⚠️  {len(committed_batches)} batches were already committed to Git")
+            print(f"🔄 Resetting Git to remove problematic commits...")
+
+            # Find the earliest problematic batch ID
+            earliest_bad_batch = min(b[0] for b in committed_batches)
+
+            # Find the last good commit (batch before the earliest bad one)
+            cursor.execute("""
+                SELECT commit_hash FROM batches
+                WHERE id < ? AND status IN ('committed', 'pushed') AND commit_hash IS NOT NULL
+                ORDER BY id DESC
+                LIMIT 1
+            """, (earliest_bad_batch,))
+
+            last_good = cursor.fetchone()
+
+            if last_good:
+                last_good_commit = last_good[0]
+                print(f"   Resetting to commit: {last_good_commit[:8]} (before batch #{earliest_bad_batch})")
+
+                # Reset git to last good commit
+                subprocess.run(
+                    ['git', 'reset', '--hard', last_good_commit],
+                    cwd=self.target_repo_dir,
+                    check=True,
+                    capture_output=True,
+                    text=True
+                )
+                print(f"   ✅ Git reset complete")
+            else:
+                print(f"   ⚠️  No good commit found before batch #{earliest_bad_batch}")
+                print(f"   💡 You may need to manually reset: git reset --hard <commit>")
+
+        for batch_id, size, file_count, status, commit_hash in problem_batches:
+            # Get the oversized files in this batch
+            cursor.execute("""
+                SELECT relative_path, size_bytes
+                FROM files
+                WHERE batch_id = ? AND size_bytes > ?
+            """, (batch_id, self.max_file_size))
+
+            oversized_files = cursor.fetchall()
+
+            print(f"   Batch #{batch_id} (status: {status}): {len(oversized_files)} oversized files")
+            for rel_path, fsize in oversized_files[:3]:
+                print(f"      - {rel_path} ({self._format_size(fsize)})")
+            if len(oversized_files) > 3:
+                print(f"      ... and {len(oversized_files) - 3} more")
+
+            # Unassign ALL files from this batch
+            cursor.execute("UPDATE files SET batch_id = NULL WHERE batch_id = ?", (batch_id,))
+
+            # Delete the batch
+            cursor.execute("DELETE FROM batches WHERE id = ?", (batch_id,))
+
+        self.conn.commit()
+        print(f"✅ Cleaned {len(problem_batches)} batches from database")
+        print(f"💡 Run --create-batches to re-batch the files (oversized files will be skipped)")
+
     @staticmethod
     def _format_size(size_bytes: int) -> str:
         """Format bytes to human readable format."""
@@ -491,6 +740,29 @@ class BatchGitPusher:
                 return f"{size_bytes:.2f} {unit}"
             size_bytes /= 1024.0
         return f"{size_bytes:.2f} PB"
+
+    @staticmethod
+    def _format_time(seconds: float) -> str:
+        """Format seconds to human readable format (days, hours, minutes, seconds)."""
+        if seconds < 60:
+            return f"{int(seconds)}s"
+
+        minutes = int(seconds // 60)
+        seconds = int(seconds % 60)
+
+        if minutes < 60:
+            return f"{minutes}m {seconds}s"
+
+        hours = minutes // 60
+        minutes = minutes % 60
+
+        if hours < 24:
+            return f"{hours}h {minutes}m {seconds}s"
+
+        days = hours // 24
+        hours = hours % 24
+
+        return f"{days}d {hours}h {minutes}m {seconds}s"
 
     def close(self):
         """Close database connection."""
@@ -530,12 +802,19 @@ Examples:
 
   # Reset failed batches
   %(prog)s /path/to/large/folder --reset-failed
+
+  # Clean oversized batches and re-create with new limits
+  %(prog)s /path/to/large/folder --clean-oversized --create-batches
+
+  # Set custom file size limit (e.g., 50MB instead of 100MB)
+  %(prog)s /path/to/large/folder --max-file-size 50 --scan
         """
     )
 
     parser.add_argument('source_dir', help='Source directory to scan')
     parser.add_argument('--db', default='batch_tracker.db', help='SQLite database path (default: batch_tracker.db)')
     parser.add_argument('--max-batch-size', type=float, default=600, help='Maximum batch size in MB (default: 600)')
+    parser.add_argument('--max-file-size', type=float, default=100, help='Maximum individual file size in MB (default: 100 for GitHub)')
     parser.add_argument('--target-repo', help='Target Git repository directory (default: source_dir)')
 
     # Actions
@@ -548,11 +827,14 @@ Examples:
     parser.add_argument('--dry-run', action='store_true', help='Show what would be done without doing it')
     parser.add_argument('--status', action='store_true', help='Print status summary')
     parser.add_argument('--reset-failed', action='store_true', help='Reset failed batches to pending')
+    parser.add_argument('--clean-oversized', action='store_true', help='Remove batches exceeding max batch size')
+    parser.add_argument('--clean-large-files', action='store_true', help='Remove batches containing files exceeding max file size')
+    parser.add_argument('--reset-git', action='store_true', help='When cleaning large files, also reset Git to remove bad commits')
 
     args = parser.parse_args()
 
     # If no action specified, show status
-    if not (args.scan or args.create_batches or args.commit_push or args.status or args.reset_failed):
+    if not (args.scan or args.create_batches or args.commit_push or args.status or args.reset_failed or args.clean_oversized or args.clean_large_files):
         args.status = True
 
     try:
@@ -560,7 +842,8 @@ Examples:
             args.source_dir,
             args.db,
             args.max_batch_size,
-            args.target_repo
+            args.target_repo,
+            args.max_file_size
         ) as pusher:
 
             if args.scan:
@@ -569,6 +852,12 @@ Examples:
 
             if args.create_batches:
                 pusher.create_batches()
+
+            if args.clean_oversized:
+                pusher.clean_oversized_batches()
+
+            if args.clean_large_files:
+                pusher.clean_batches_with_large_files(reset_git=args.reset_git)
 
             if args.reset_failed:
                 pusher.reset_failed_batches()

@@ -66,6 +66,15 @@ python3 batch_git_pusher.py /path/to/1TB/folder --commit-push --no-push
 python3 batch_git_pusher.py /path/to/1TB/folder --commit-push --start-from 42
 ```
 
+#### Clean Oversized Batches
+```bash
+# Remove batches with files larger than 600MB
+python3 batch_git_pusher.py /path/to/1TB/folder --clean-oversized
+
+# Then recreate batches (files > 600MB will be skipped)
+python3 batch_git_pusher.py /path/to/1TB/folder --create-batches
+```
+
 #### Retry Failed Batches
 ```bash
 # Reset failed batches to pending
@@ -118,7 +127,7 @@ python3 batch_git_pusher.py /source/folder --target-repo /git/repo --scan --comm
 ### 2. Batch Creation
 - Groups files into batches under 600MB (or custom size)
 - Uses largest-first packing algorithm for efficient space usage
-- Handles files larger than batch size individually
+- **Skips files larger than batch size** (they won't be committed)
 - Creates batch records in database
 
 ### 3. Commit Phase
@@ -181,7 +190,7 @@ Total batches:    1,685
 - **Permission Errors**: Skipped automatically during scan
 - **Git Errors**: Batch marked as failed, can be reset and retried
 - **Interrupted Operations**: Progress saved, can resume from last successful batch
-- **Large Files**: Files exceeding batch size get their own dedicated batch
+- **Large Files**: Files exceeding batch size (>600MB) are skipped and not committed
 
 ## Performance Tips
 
