@@ -328,7 +328,8 @@ class BatchGitPusher:
         processed_size = 0
         processed_files = 0
         start_time = time.time()
-        batch_times = []  # Track individual batch times for averaging
+        batch_times = []  # Track individual batch times (without wait) for averaging
+        ROLLING_WINDOW = 10  # Use last 10 batches for more accurate estimates
 
         for batch_id, size, file_count in pending_batches:
             batch_start_time = time.time()
@@ -379,43 +380,58 @@ class BatchGitPusher:
                 print(f"  ✅ Committed: {commit_hash[:8]}")
 
                 # Git push
+                push_start_time = time.time()
                 if push:
                     self._git_push()
+                    push_elapsed = time.time() - push_start_time
                     cursor.execute(
                         "UPDATE batches SET status = 'pushed' WHERE id = ?",
                         (batch_id,)
                     )
                     self.conn.commit()
-                    print(f"  ✅ Pushed to remote")
+                    print(f"  ✅ Pushed to remote (took {self._format_time(push_elapsed)})")
 
-                # Update cumulative stats
+                # Track batch time BEFORE the wait (actual processing time)
+                batch_elapsed_before_wait = time.time() - batch_start_time
+                batch_times.append(batch_elapsed_before_wait)
+
+                # Update cumulative stats (needed for remaining_batches calculation)
                 processed_size += size
                 processed_files += file_count
                 remaining_batches = total_batches - processed_batches
                 remaining_size = total_size - processed_size
                 remaining_files = total_files - processed_files
 
-                # Track batch time
-                batch_elapsed = time.time() - batch_start_time
-                batch_times.append(batch_elapsed)
-
-                # Calculate time estimates
+                # Calculate time estimates using rolling average of recent batches
                 elapsed_total = time.time() - start_time
                 if processed_batches > 0:
-                    avg_time_per_batch = sum(batch_times) / len(batch_times)
+                    # Use rolling window average for more accurate recent estimates
+                    recent_batches = batch_times[-ROLLING_WINDOW:] if len(batch_times) > ROLLING_WINDOW else batch_times
+                    avg_batch_time = sum(recent_batches) / len(recent_batches)
+
+                    # Add 20s per remaining batch (except the last one)
+                    wait_time_per_batch = 20 if remaining_batches > 1 else 0
+                    avg_time_per_batch = avg_batch_time + wait_time_per_batch
+
                     estimated_remaining_time = avg_time_per_batch * remaining_batches
                     estimated_total_time = elapsed_total + estimated_remaining_time
 
                     elapsed_str = self._format_time(elapsed_total)
                     remaining_str = self._format_time(estimated_remaining_time)
                     total_str = self._format_time(estimated_total_time)
+                    batch_time_str = self._format_time(batch_elapsed_before_wait)
 
                     print(f"  📊 Progress: {self._format_size(processed_size)}/{self._format_size(total_size)} " +
                           f"({processed_files:,}/{total_files:,} files) | Remaining: {remaining_batches} batches")
-                    print(f"  ⏱️  Time: Elapsed: {elapsed_str} | Est. Remaining: {remaining_str} | Est. Total: {total_str}")
+                    print(f"  ⏱️  Batch: {batch_time_str} | Elapsed: {elapsed_str} | ETA: {remaining_str} | Total: {total_str}")
                 else:
                     print(f"  📊 Progress: {self._format_size(processed_size)}/{self._format_size(total_size)} " +
                           f"({processed_files:,}/{total_files:,} files) | Remaining: {remaining_batches} batches")
+
+                # Wait after showing stats (if push was enabled and there are remaining batches)
+                if push and remaining_batches > 0:
+                    print(f"  ⏸️  Waiting 20s to avoid rate limiting...")
+                    time.sleep(20)
 
             except subprocess.CalledProcessError as e:
                 error_msg = f"Git error: {e.stderr if hasattr(e, 'stderr') else str(e)}"
@@ -607,6 +623,54 @@ class BatchGitPusher:
             self._print_batch_summary()
 
         print("="*60)
+
+    def list_large_files(self, output_file: Optional[str] = None):
+        """List all files exceeding max_file_size."""
+        cursor = self.conn.cursor()
+
+        cursor.execute("""
+            SELECT relative_path, size_bytes
+            FROM files
+            WHERE size_bytes > ?
+            ORDER BY size_bytes DESC
+        """, (self.max_file_size,))
+
+        large_files = cursor.fetchall()
+
+        if not large_files:
+            print(f"✅ No files exceed {self._format_size(self.max_file_size)}")
+            return
+
+        total_size = sum(size for _, size in large_files)
+
+        print(f"\n{'='*80}")
+        print(f"📋 FILES EXCEEDING {self._format_size(self.max_file_size)}")
+        print(f"{'='*80}")
+        print(f"Total: {len(large_files):,} files ({self._format_size(total_size)})")
+        print(f"{'='*80}\n")
+
+        # Display format
+        output_lines = []
+        for rel_path, size in large_files:
+            line = f"{self._format_size(size):>12}  {rel_path}"
+            output_lines.append(line)
+            print(line)
+
+        print(f"\n{'='*80}")
+        print(f"Total: {len(large_files):,} files ({self._format_size(total_size)})")
+        print(f"{'='*80}")
+
+        # Write to file if requested
+        if output_file:
+            with open(output_file, 'w') as f:
+                f.write(f"Files exceeding {self._format_size(self.max_file_size)}\n")
+                f.write(f"Total: {len(large_files):,} files ({self._format_size(total_size)})\n")
+                f.write("="*80 + "\n\n")
+                for line in output_lines:
+                    f.write(line + "\n")
+                f.write("\n" + "="*80 + "\n")
+                f.write(f"Total: {len(large_files):,} files ({self._format_size(total_size)})\n")
+            print(f"\n💾 Written to: {output_file}")
 
     def reset_failed_batches(self):
         """Reset failed batches to pending status."""
@@ -808,6 +872,10 @@ Examples:
 
   # Set custom file size limit (e.g., 50MB instead of 100MB)
   %(prog)s /path/to/large/folder --max-file-size 50 --scan
+
+  # List all files exceeding the file size limit
+  %(prog)s /path/to/large/folder --list-large-files
+  %(prog)s /path/to/large/folder --list-large-files --output large_files.txt
         """
     )
 
@@ -816,6 +884,7 @@ Examples:
     parser.add_argument('--max-batch-size', type=float, default=600, help='Maximum batch size in MB (default: 600)')
     parser.add_argument('--max-file-size', type=float, default=100, help='Maximum individual file size in MB (default: 100 for GitHub)')
     parser.add_argument('--target-repo', help='Target Git repository directory (default: source_dir)')
+    parser.add_argument('--output', help='Output file path for --list-large-files')
 
     # Actions
     parser.add_argument('--scan', action='store_true', help='Scan directory and store file information')
@@ -830,11 +899,12 @@ Examples:
     parser.add_argument('--clean-oversized', action='store_true', help='Remove batches exceeding max batch size')
     parser.add_argument('--clean-large-files', action='store_true', help='Remove batches containing files exceeding max file size')
     parser.add_argument('--reset-git', action='store_true', help='When cleaning large files, also reset Git to remove bad commits')
+    parser.add_argument('--list-large-files', action='store_true', help='List all files exceeding max file size')
 
     args = parser.parse_args()
 
     # If no action specified, show status
-    if not (args.scan or args.create_batches or args.commit_push or args.status or args.reset_failed or args.clean_oversized or args.clean_large_files):
+    if not (args.scan or args.create_batches or args.commit_push or args.status or args.reset_failed or args.clean_oversized or args.clean_large_files or args.list_large_files):
         args.status = True
 
     try:
@@ -861,6 +931,9 @@ Examples:
 
             if args.reset_failed:
                 pusher.reset_failed_batches()
+
+            if args.list_large_files:
+                pusher.list_large_files(output_file=args.output)
 
             if args.commit_push:
                 pusher.commit_and_push_batches(
