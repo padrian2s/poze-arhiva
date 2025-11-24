@@ -1,0 +1,595 @@
+#!/usr/bin/env python3
+"""
+Large File Repository Batch Git Pusher
+Scans a directory, creates batches under 600MB, and commits/pushes to Git.
+Supports resume capability and selective scanning.
+"""
+
+import os
+import sqlite3
+import argparse
+import hashlib
+import subprocess
+import sys
+from pathlib import Path
+from typing import Optional, List, Tuple
+from datetime import datetime
+
+
+class BatchGitPusher:
+    def __init__(self, source_dir: str, db_path: str = "batch_tracker.db",
+                 max_batch_size_mb: float = 600, target_repo_dir: Optional[str] = None):
+        """
+        Initialize the batch pusher.
+
+        Args:
+            source_dir: Directory to scan for files
+            db_path: SQLite database path
+            max_batch_size_mb: Maximum batch size in MB (default 600MB)
+            target_repo_dir: Target Git repository directory (defaults to source_dir)
+        """
+        self.source_dir = Path(source_dir).resolve()
+        self.db_path = db_path
+        self.max_batch_size = int(max_batch_size_mb * 1024 * 1024)  # Convert to bytes
+        self.target_repo_dir = Path(target_repo_dir).resolve() if target_repo_dir else self.source_dir
+
+        if not self.source_dir.exists():
+            raise ValueError(f"Source directory does not exist: {source_dir}")
+
+        self.conn = None
+        self._init_database()
+
+    def _init_database(self):
+        """Initialize SQLite database with schema."""
+        self.conn = sqlite3.connect(self.db_path)
+        self.conn.execute("PRAGMA journal_mode=WAL")  # Better concurrency
+        cursor = self.conn.cursor()
+
+        # Files table
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS files (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                file_path TEXT NOT NULL UNIQUE,
+                relative_path TEXT NOT NULL,
+                size_bytes INTEGER NOT NULL,
+                batch_id INTEGER,
+                scanned_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (batch_id) REFERENCES batches(id)
+            )
+        """)
+
+        # Batches table
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS batches (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                total_size_bytes INTEGER NOT NULL,
+                file_count INTEGER NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                commit_hash TEXT,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                committed_at TIMESTAMP,
+                error_message TEXT,
+                CHECK (status IN ('pending', 'committing', 'committed', 'pushed', 'failed'))
+            )
+        """)
+
+        # Create indexes for performance
+        cursor.execute("""
+            CREATE INDEX IF NOT EXISTS idx_files_batch
+            ON files(batch_id)
+        """)
+        cursor.execute("""
+            CREATE INDEX IF NOT EXISTS idx_files_size
+            ON files(size_bytes)
+        """)
+        cursor.execute("""
+            CREATE INDEX IF NOT EXISTS idx_batches_status
+            ON batches(status)
+        """)
+
+        self.conn.commit()
+
+    def scan_directory(self, force_rescan: bool = False):
+        """
+        Scan the source directory and store file information.
+
+        Args:
+            force_rescan: If True, clear existing scan data and rescan
+        """
+        if force_rescan:
+            print("🔄 Force rescan enabled. Clearing existing file data...")
+            self.conn.execute("DELETE FROM files")
+            self.conn.commit()
+
+        cursor = self.conn.cursor()
+        cursor.execute("SELECT COUNT(*) FROM files")
+        existing_count = cursor.fetchone()[0]
+
+        if existing_count > 0 and not force_rescan:
+            print(f"📊 Found {existing_count:,} files already scanned. Use --force-rescan to rescan.")
+            return
+
+        print(f"🔍 Scanning directory: {self.source_dir}")
+        print(f"⚠️  This may take a while for large directories...")
+
+        file_count = 0
+        total_size = 0
+        batch_size = 1000  # Insert in batches for performance
+        batch_data = []
+
+        try:
+            for root, dirs, files in os.walk(self.source_dir):
+                # Skip .git directories
+                if '.git' in dirs:
+                    dirs.remove('.git')
+
+                root_path = Path(root)
+
+                for filename in files:
+                    file_path = root_path / filename
+
+                    try:
+                        # Get file stats
+                        stat_info = file_path.stat()
+                        size = stat_info.st_size
+                        relative_path = file_path.relative_to(self.source_dir)
+
+                        batch_data.append((
+                            str(file_path),
+                            str(relative_path),
+                            size
+                        ))
+
+                        file_count += 1
+                        total_size += size
+
+                        # Insert in batches
+                        if len(batch_data) >= batch_size:
+                            cursor.executemany(
+                                "INSERT OR IGNORE INTO files (file_path, relative_path, size_bytes) VALUES (?, ?, ?)",
+                                batch_data
+                            )
+                            self.conn.commit()
+                            batch_data.clear()
+                            print(f"  📁 Scanned {file_count:,} files ({self._format_size(total_size)})...", end='\r')
+
+                    except (OSError, PermissionError) as e:
+                        print(f"⚠️  Skipping {file_path}: {e}", file=sys.stderr)
+                        continue
+
+            # Insert remaining files
+            if batch_data:
+                cursor.executemany(
+                    "INSERT OR IGNORE INTO files (file_path, relative_path, size_bytes) VALUES (?, ?, ?)",
+                    batch_data
+                )
+                self.conn.commit()
+
+            print(f"\n✅ Scan complete: {file_count:,} files ({self._format_size(total_size)})")
+
+        except KeyboardInterrupt:
+            print("\n⚠️  Scan interrupted. Progress saved.")
+            self.conn.commit()
+            raise
+
+    def create_batches(self):
+        """Create batches from unbatched files, respecting size constraints."""
+        cursor = self.conn.cursor()
+
+        # Check for unbatched files
+        cursor.execute("SELECT COUNT(*), SUM(size_bytes) FROM files WHERE batch_id IS NULL")
+        unbatched_count, unbatched_size = cursor.fetchone()
+
+        if unbatched_count == 0:
+            print("✅ All files are already batched.")
+            return
+
+        print(f"📦 Creating batches from {unbatched_count:,} unbatched files ({self._format_size(unbatched_size or 0)})")
+        print(f"   Max batch size: {self._format_size(self.max_batch_size)}")
+
+        # Get unbatched files ordered by size (largest first for better packing)
+        cursor.execute("""
+            SELECT id, size_bytes, relative_path
+            FROM files
+            WHERE batch_id IS NULL
+            ORDER BY size_bytes DESC
+        """)
+
+        current_batch_files = []
+        current_batch_size = 0
+        batches_created = 0
+
+        for file_id, size, rel_path in cursor.fetchall():
+            # Check if single file exceeds max batch size
+            if size > self.max_batch_size:
+                print(f"⚠️  File exceeds max batch size: {rel_path} ({self._format_size(size)})")
+                # Create a dedicated batch for this file
+                self._create_batch_record([file_id], size)
+                batches_created += 1
+                continue
+
+            # Check if adding this file would exceed batch size
+            if current_batch_size + size > self.max_batch_size and current_batch_files:
+                # Save current batch
+                self._create_batch_record(current_batch_files, current_batch_size)
+                batches_created += 1
+                current_batch_files = []
+                current_batch_size = 0
+
+            # Add file to current batch
+            current_batch_files.append(file_id)
+            current_batch_size += size
+
+        # Save final batch
+        if current_batch_files:
+            self._create_batch_record(current_batch_files, current_batch_size)
+            batches_created += 1
+
+        print(f"✅ Created {batches_created} batches")
+        self._print_batch_summary()
+
+    def _create_batch_record(self, file_ids: List[int], total_size: int):
+        """Create a batch record and assign files to it."""
+        cursor = self.conn.cursor()
+
+        # Create batch
+        cursor.execute(
+            "INSERT INTO batches (total_size_bytes, file_count, status) VALUES (?, ?, 'pending')",
+            (total_size, len(file_ids))
+        )
+        batch_id = cursor.lastrowid
+
+        # Assign files to batch
+        cursor.executemany(
+            "UPDATE files SET batch_id = ? WHERE id = ?",
+            [(batch_id, fid) for fid in file_ids]
+        )
+
+        self.conn.commit()
+
+    def commit_and_push_batches(self, start_from_batch: Optional[int] = None,
+                                 push: bool = True, dry_run: bool = False):
+        """
+        Commit and optionally push pending batches.
+
+        Args:
+            start_from_batch: Start from specific batch ID (for resume). If None, automatically
+                              resumes from the last successfully processed batch.
+            push: Whether to push after commit
+            dry_run: If True, show what would be done without doing it
+        """
+        cursor = self.conn.cursor()
+
+        # If no start_from_batch specified, automatically determine where to resume
+        if start_from_batch is None:
+            cursor.execute("""
+                SELECT MAX(id) FROM batches
+                WHERE status IN ('committed', 'pushed')
+            """)
+            last_completed = cursor.fetchone()[0]
+
+            if last_completed is not None:
+                start_from_batch = last_completed + 1
+                print(f"📍 Auto-resuming from batch #{start_from_batch} (last completed: #{last_completed})")
+
+        # Find pending batches
+        query = "SELECT id, total_size_bytes, file_count FROM batches WHERE status = 'pending'"
+        if start_from_batch:
+            query += f" AND id >= {start_from_batch}"
+        query += " ORDER BY id"
+
+        cursor.execute(query)
+        pending_batches = cursor.fetchall()
+
+        if not pending_batches:
+            print("✅ No pending batches to commit.")
+            return
+
+        print(f"🚀 Found {len(pending_batches)} pending batches")
+
+        for batch_id, size, file_count in pending_batches:
+            print(f"\n{'[DRY RUN] ' if dry_run else ''}Processing Batch #{batch_id}: {file_count} files ({self._format_size(size)})")
+
+            try:
+                if not dry_run:
+                    self._update_batch_status(batch_id, 'committing')
+
+                # Get files in this batch
+                cursor.execute("""
+                    SELECT file_path, relative_path
+                    FROM files
+                    WHERE batch_id = ?
+                """, (batch_id,))
+                batch_files = cursor.fetchall()
+
+                if dry_run:
+                    print(f"  Would commit {len(batch_files)} files")
+                    for _, rel_path in batch_files[:5]:
+                        print(f"    - {rel_path}")
+                    if len(batch_files) > 5:
+                        print(f"    ... and {len(batch_files) - 5} more files")
+                    continue
+
+                # Copy files to target repo if needed
+                if self.target_repo_dir != self.source_dir:
+                    self._copy_files_to_repo(batch_files)
+
+                # Git add files
+                self._git_add_files(batch_files)
+
+                # Git commit
+                commit_msg = f"Batch #{batch_id}: {file_count} files ({self._format_size(size)})\n\nAuto-generated by batch_git_pusher"
+                commit_hash = self._git_commit(commit_msg)
+
+                # Update batch record
+                cursor.execute("""
+                    UPDATE batches
+                    SET status = 'committed', commit_hash = ?, committed_at = CURRENT_TIMESTAMP
+                    WHERE id = ?
+                """, (commit_hash, batch_id))
+                self.conn.commit()
+
+                print(f"  ✅ Committed: {commit_hash[:8]}")
+
+                # Git push
+                if push:
+                    self._git_push()
+                    cursor.execute(
+                        "UPDATE batches SET status = 'pushed' WHERE id = ?",
+                        (batch_id,)
+                    )
+                    self.conn.commit()
+                    print(f"  ✅ Pushed to remote")
+
+            except subprocess.CalledProcessError as e:
+                error_msg = f"Git error: {e.stderr if hasattr(e, 'stderr') else str(e)}"
+                print(f"  ❌ Error: {error_msg}", file=sys.stderr)
+
+                if not dry_run:
+                    cursor.execute(
+                        "UPDATE batches SET status = 'failed', error_message = ? WHERE id = ?",
+                        (error_msg, batch_id)
+                    )
+                    self.conn.commit()
+
+                raise
+
+            except Exception as e:
+                error_msg = str(e)
+                print(f"  ❌ Error: {error_msg}", file=sys.stderr)
+
+                if not dry_run:
+                    cursor.execute(
+                        "UPDATE batches SET status = 'failed', error_message = ? WHERE id = ?",
+                        (error_msg, batch_id)
+                    )
+                    self.conn.commit()
+
+                raise
+
+    def _copy_files_to_repo(self, batch_files: List[Tuple[str, str]]):
+        """Copy files from source to target repository."""
+        for src_path, rel_path in batch_files:
+            dest_path = self.target_repo_dir / rel_path
+            dest_path.parent.mkdir(parents=True, exist_ok=True)
+
+            # Use os.link for hardlink (efficient) or fall back to copy
+            try:
+                os.link(src_path, dest_path)
+            except OSError:
+                import shutil
+                shutil.copy2(src_path, dest_path)
+
+    def _git_add_files(self, batch_files: List[Tuple[str, str]]):
+        """Add files to Git staging area."""
+        file_paths = [rel_path for _, rel_path in batch_files]
+
+        # Add files in chunks to avoid command line length limits
+        chunk_size = 100
+        for i in range(0, len(file_paths), chunk_size):
+            chunk = file_paths[i:i + chunk_size]
+            subprocess.run(
+                ['git', 'add'] + chunk,
+                cwd=self.target_repo_dir,
+                check=True,
+                capture_output=True,
+                text=True
+            )
+
+    def _git_commit(self, message: str) -> str:
+        """Create a Git commit and return the commit hash."""
+        result = subprocess.run(
+            ['git', 'commit', '-m', message],
+            cwd=self.target_repo_dir,
+            check=True,
+            capture_output=True,
+            text=True
+        )
+
+        # Get commit hash
+        result = subprocess.run(
+            ['git', 'rev-parse', 'HEAD'],
+            cwd=self.target_repo_dir,
+            check=True,
+            capture_output=True,
+            text=True
+        )
+
+        return result.stdout.strip()
+
+    def _git_push(self):
+        """Push commits to remote."""
+        subprocess.run(
+            ['git', 'push'],
+            cwd=self.target_repo_dir,
+            check=True,
+            capture_output=True,
+            text=True
+        )
+
+    def _update_batch_status(self, batch_id: int, status: str):
+        """Update batch status."""
+        self.conn.execute(
+            "UPDATE batches SET status = ? WHERE id = ?",
+            (status, batch_id)
+        )
+        self.conn.commit()
+
+    def _print_batch_summary(self):
+        """Print summary of batches by status."""
+        cursor = self.conn.cursor()
+        cursor.execute("""
+            SELECT status, COUNT(*), SUM(total_size_bytes), SUM(file_count)
+            FROM batches
+            GROUP BY status
+        """)
+
+        print("\n📊 Batch Summary:")
+        for status, count, total_size, total_files in cursor.fetchall():
+            print(f"   {status.upper()}: {count} batches, {total_files:,} files, {self._format_size(total_size or 0)}")
+
+    def print_status(self):
+        """Print overall status."""
+        cursor = self.conn.cursor()
+
+        # File stats
+        cursor.execute("SELECT COUNT(*), SUM(size_bytes) FROM files")
+        total_files, total_size = cursor.fetchone()
+
+        cursor.execute("SELECT COUNT(*), SUM(size_bytes) FROM files WHERE batch_id IS NULL")
+        unbatched_files, unbatched_size = cursor.fetchone()
+
+        # Batch stats
+        cursor.execute("SELECT COUNT(*) FROM batches")
+        total_batches = cursor.fetchone()[0]
+
+        print("\n" + "="*60)
+        print("📊 STATUS SUMMARY")
+        print("="*60)
+        print(f"Files scanned:    {total_files:,} ({self._format_size(total_size or 0)})")
+        print(f"Unbatched files:  {unbatched_files:,} ({self._format_size(unbatched_size or 0)})")
+        print(f"Total batches:    {total_batches}")
+
+        if total_batches > 0:
+            self._print_batch_summary()
+
+        print("="*60)
+
+    def reset_failed_batches(self):
+        """Reset failed batches to pending status."""
+        cursor = self.conn.cursor()
+        cursor.execute("UPDATE batches SET status = 'pending', error_message = NULL WHERE status = 'failed'")
+        affected = cursor.rowcount
+        self.conn.commit()
+        print(f"✅ Reset {affected} failed batches to pending status")
+
+    @staticmethod
+    def _format_size(size_bytes: int) -> str:
+        """Format bytes to human readable format."""
+        for unit in ['B', 'KB', 'MB', 'GB', 'TB']:
+            if size_bytes < 1024.0:
+                return f"{size_bytes:.2f} {unit}"
+            size_bytes /= 1024.0
+        return f"{size_bytes:.2f} PB"
+
+    def close(self):
+        """Close database connection."""
+        if self.conn:
+            self.conn.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close()
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Batch large file repositories into Git commits under size constraints",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Examples:
+  # Scan directory and create batches
+  %(prog)s /path/to/large/folder --scan
+
+  # Commit and push all pending batches (auto-resumes from last completed)
+  %(prog)s /path/to/large/folder --commit-push
+
+  # Full workflow: scan and commit
+  %(prog)s /path/to/large/folder --scan --commit-push
+
+  # Resume from specific batch (overrides auto-resume)
+  %(prog)s /path/to/large/folder --commit-push --start-from 42
+
+  # Dry run to see what would be committed
+  %(prog)s /path/to/large/folder --commit-push --dry-run
+
+  # Force rescan
+  %(prog)s /path/to/large/folder --scan --force-rescan
+
+  # Reset failed batches
+  %(prog)s /path/to/large/folder --reset-failed
+        """
+    )
+
+    parser.add_argument('source_dir', help='Source directory to scan')
+    parser.add_argument('--db', default='batch_tracker.db', help='SQLite database path (default: batch_tracker.db)')
+    parser.add_argument('--max-batch-size', type=float, default=600, help='Maximum batch size in MB (default: 600)')
+    parser.add_argument('--target-repo', help='Target Git repository directory (default: source_dir)')
+
+    # Actions
+    parser.add_argument('--scan', action='store_true', help='Scan directory and store file information')
+    parser.add_argument('--force-rescan', action='store_true', help='Force rescan even if files exist in DB')
+    parser.add_argument('--create-batches', action='store_true', help='Create batches from unbatched files')
+    parser.add_argument('--commit-push', action='store_true', help='Commit and push pending batches')
+    parser.add_argument('--no-push', action='store_true', help='Commit but do not push')
+    parser.add_argument('--start-from', type=int, help='Start from specific batch ID (default: auto-resume from last completed)')
+    parser.add_argument('--dry-run', action='store_true', help='Show what would be done without doing it')
+    parser.add_argument('--status', action='store_true', help='Print status summary')
+    parser.add_argument('--reset-failed', action='store_true', help='Reset failed batches to pending')
+
+    args = parser.parse_args()
+
+    # If no action specified, show status
+    if not (args.scan or args.create_batches or args.commit_push or args.status or args.reset_failed):
+        args.status = True
+
+    try:
+        with BatchGitPusher(
+            args.source_dir,
+            args.db,
+            args.max_batch_size,
+            args.target_repo
+        ) as pusher:
+
+            if args.scan:
+                pusher.scan_directory(force_rescan=args.force_rescan)
+                pusher.create_batches()
+
+            if args.create_batches:
+                pusher.create_batches()
+
+            if args.reset_failed:
+                pusher.reset_failed_batches()
+
+            if args.commit_push:
+                pusher.commit_and_push_batches(
+                    start_from_batch=args.start_from,
+                    push=not args.no_push,
+                    dry_run=args.dry_run
+                )
+
+            if args.status:
+                pusher.print_status()
+
+    except KeyboardInterrupt:
+        print("\n⚠️  Interrupted by user")
+        sys.exit(1)
+    except Exception as e:
+        print(f"❌ Error: {e}", file=sys.stderr)
+        sys.exit(1)
+
+
+if __name__ == '__main__':
+    main()
